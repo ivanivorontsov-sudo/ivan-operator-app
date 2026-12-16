@@ -1,6 +1,6 @@
 {
   "name": "ivanoperator",
-  "version": "1.2.8",
+  "version": "1.2.9",
   "description": "ИванОператор — ИИ управляет компьютером по скриншотам",
   "main": "app/main.js",
   "author": {
@@ -13,7 +13,8 @@
     "start": "electron .",
     "test": "node --test test/*.test.js",
     "dist:linux": "electron-builder --linux AppImage",
-    "dist:win": "electron-builder --win"
+    "build:native": "node scripts/build-native.js",
+    "dist:win": "node scripts/build-win.js"
   },
   "devDependencies": {
     "electron": "33.4.11",

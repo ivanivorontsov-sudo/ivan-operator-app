@@ -5,6 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { app, screen, desktopCapturer, nativeImage } = require('electron');
+const fb = require('./win_fallback');
 
 const IS_WIN = process.platform === 'win32';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -30,88 +31,169 @@ function helperPath(name) {
 
 // ---------------- Windows: постоянный PowerShell-помощник (PMv2 DPI, SendInput, UIA) ----------------
 class WinHelper {
-  constructor() { this.proc = null; this.queue = []; this.buf = ''; }
-  start() {
-    if (this.proc) return;
-    this.proc = spawn('powershell.exe', ['-NoProfile', '-NoLogo', '-ExecutionPolicy', 'Bypass', '-File', helperPath('win_helper.ps1')], { windowsHide: true });
-    this.proc.stdout.setEncoding('utf8');
-    this.proc.stdout.on('data', (d) => {
-      this.buf += d;
-      let i;
-      while ((i = this.buf.indexOf('\n')) >= 0) {
-        const line = this.buf.slice(0, i).trim(); this.buf = this.buf.slice(i + 1);
-        if (!line.startsWith('{')) continue;
-        const q = this.queue.shift();
-        if (q) { try { q.resolve(JSON.parse(line)); } catch (e) { q.reject(e); } }
-      }
+  constructor(title) { this.proc = null; this.queue = []; this.buf = ''; this.failed = ''; this.errText = ''; this.title = title || 'Помощник Windows'; this.target = 'powershell.exe'; }
+  _attach(onLine) {
+    const proc = this.proc; if (!proc) return;
+    if (proc.stdout) {
+      proc.stdout.setEncoding('utf8');
+      proc.stdout.on('data', (d) => {
+        this.buf += d; let i;
+        while ((i = this.buf.indexOf('\n')) >= 0) { const line = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1); onLine(line); }
+      });
+    }
+    if (proc.stderr) proc.stderr.on('data', (d) => { this.errText = ((this.errText || '') + d).slice(-400); if (this.title === 'Помощник Windows') console.error('[win_helper]', String(d)); });
+    if (proc.stdin) proc.stdin.on('error', (e) => { this.errText = ((this.errText || '') + (e && e.message || e)).slice(-400); });
+    proc.on('error', (e) => {
+      this.failed = fb.spawnFailMessage(this.title, this.target, e);
+      this.proc = null;
+      const err = Object.assign(new Error(this.failed), { nativeDown: this.title === 'Нативный помощник' });
+      for (const q of this.queue.splice(0)) q.reject(err);
     });
-    this.proc.stderr.on('data', (d) => console.error('[win_helper]', String(d)));
-    this.proc.on('exit', () => { this.proc = null; for (const q of this.queue.splice(0)) q.reject(new Error('Помощник Windows завершился')); });
+    proc.on('exit', (code, sig) => {
+      this.proc = null;
+      const err = Object.assign(new Error(fb.exitMessage(this.title, code, sig, this.errText)), { nativeDown: this.title === 'Нативный помощник' });
+      for (const q of this.queue.splice(0)) q.reject(err);
+    });
+  }
+  start() {
+    if (this.proc || this.failed) return;
+    const script = helperPath('win_helper.ps1');
+    this.target = 'powershell.exe';
+    this.buf = ''; this.errText = '';
+    this.proc = spawn('powershell.exe', ['-NoProfile', '-NoLogo', '-ExecutionPolicy', 'Bypass', '-File', script], { windowsHide: true });
+    this._attach((line) => {
+      const s = String(line || '').trim(); if (!s.startsWith('{')) return;
+      const q = this.queue.shift(); if (!q) return;
+      try { q.resolve(JSON.parse(s)); } catch (e) { q.reject(e); }
+    });
   }
   call(obj, timeout = 30000) {
-    this.start();
+    if (this.failed) return Promise.reject(new Error(this.failed));
+    try { this.start(); } catch (e) { this.failed = e.message; return Promise.reject(new Error(this.failed)); }
+    if (!this.proc || !this.proc.stdin) return Promise.reject(new Error(this.failed || fb.spawnFailMessage(this.title, this.target)));
     return new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('Помощник Windows не ответил')), timeout);
+      const t = setTimeout(() => {
+        const q = this.queue.shift();
+        const err = new Error(this.failed || fb.silentMessage(this.title, timeout) + (this.errText ? '. Вывод: ' + this.errText.trim().slice(-200) : ''));
+        if (q) q.reject(err); else reject(err);
+      }, timeout);
       this.queue.push({ resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } });
-      this.proc.stdin.write(JSON.stringify(obj) + '\n');
+      try { this.proc.stdin.write(JSON.stringify(obj) + '\n'); }
+      catch (e) { const q = this.queue.shift(); const err = new Error(fb.spawnFailMessage(this.title, this.target, e)); if (q) q.reject(err); else reject(err); }
     });
   }
   stop() { if (this.proc) this.proc.kill(); }
 }
-// Нативный помощник iop_win.exe (C, WinAPI): работает и в Windows, и в Wine, где нет PowerShell/UIA.
+// Нативный помощник iop_win.exe (C, WinAPI): Windows и Wine, где нет PowerShell/UIA.
+// Файл лежит в helpers/native и в сборке распакован из asar: resources/app.asar.unpacked/helpers/native/iop_win.exe.
 class NativeHelper extends WinHelper {
+  constructor() { super('Нативный помощник'); this.up = null; this.reason = ''; }
   start() {
-    if (this.proc) return;
-    this.proc = spawn(helperPath(path.join('native', 'iop_win.exe')), [], { windowsHide: true });
-    this.buf = ''; this.ready = false;
-    this.proc.stdout.setEncoding('utf8');
-    this.proc.stdout.on('data', (d) => {
-      this.buf += d; let i;
-      while ((i = this.buf.indexOf('\n')) >= 0) {
-        const line = this.buf.slice(0, i).trim(); this.buf = this.buf.slice(i + 1);
-        if (!line.startsWith('{') || line.includes('"ready"')) continue;
-        const q = this.queue.shift(); if (q) { try { q.resolve(JSON.parse(line)); } catch (e) { q.reject(e); } }
-      }
+    if (this.proc || this.failed) return;
+    const exe = helperPath(path.join('native', 'iop_win.exe'));
+    this.target = exe; this.exe = exe;
+    if (!fs.existsSync(exe)) { this.failed = fb.spawnFailMessage(this.title, exe, { code: 'ENOENT' }); return; }
+    this.buf = ''; this.errText = '';
+    this.proc = spawn(exe, [], { windowsHide: true });
+    this._attach((line) => {
+      const msg = fb.acceptNativeLine(line);
+      if (!msg) return;
+      const q = this.queue.shift(); if (!q) return;
+      if (msg.__bad) q.reject(new Error('Нативный помощник прислал не JSON: ' + msg.raw));
+      else q.resolve(msg);
     });
-    this.proc.on('error', () => {});
-    this.proc.on('exit', () => { this.proc = null; for (const q of this.queue.splice(0)) q.reject(new Error('Нативный помощник завершился')); });
   }
   raw(line, timeout = 30000) {
-    this.start();
+    if (this.failed) return Promise.reject(Object.assign(new Error(this.failed), { nativeDown: true }));
+    try { this.start(); } catch (e) { this.failed = fb.spawnFailMessage(this.title, this.exe || this.target, e); return Promise.reject(Object.assign(new Error(this.failed), { nativeDown: true })); }
+    if (!this.proc || !this.proc.stdin) return Promise.reject(Object.assign(new Error(this.failed || fb.spawnFailMessage(this.title, this.exe || this.target)), { nativeDown: true }));
     return new Promise((resolve, reject) => {
-      const t = setTimeout(() => { reject(new Error('Нативный помощник не ответил')); try { this.proc.kill(); } catch {} }, timeout);
+      const t = setTimeout(() => {
+        const q = this.queue.shift();
+        const err = Object.assign(new Error(this.failed || fb.silentMessage(this.title, timeout) + (this.errText ? '. Вывод: ' + this.errText.trim().slice(-200) : '')), { nativeDown: true });
+        if (q) q.reject(err); else reject(err);
+        try { if (this.proc) this.proc.kill(); } catch {}
+      }, timeout);
       this.queue.push({ resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } });
-      this.proc.stdin.write(line.map((x) => String(x ?? '').replace(/[\t\r\n]/g, ' ')).join('\t') + '\n');
+      try { this.proc.stdin.write(line.map((x) => String(x ?? '').replace(/[\t\r\n]/g, ' ')).join('\t') + '\n'); }
+      catch (e) {
+        const q = this.queue.shift();
+        const err = Object.assign(new Error(fb.spawnFailMessage(this.title, this.exe || this.target, e)), { nativeDown: true });
+        if (q) q.reject(err); else reject(err);
+      }
     });
   }
 }
 const nat = IS_WIN ? new NativeHelper() : null;
 const ps = IS_WIN ? new WinHelper() : null;
-// Единая точка: базовые операции — нативно; UIA/список приложений — PowerShell, если он есть
+async function nativeUp() {
+  if (!nat) return false;
+  if (nat.up === true && nat.proc) return true;
+  if (nat.up === false) return false;
+  try {
+    const r = await nat.raw(['ping'], 4000);
+    nat.up = !!(r && r.ok);
+    if (!nat.up) nat.reason = 'Нативный помощник не ответил на ping' + (r ? ': ' + JSON.stringify(r).slice(0, 180) : '');
+    return nat.up;
+  } catch (e) { nat.up = false; nat.reason = e.message || String(e); return false; }
+}
+async function psOrThrow(q, timeout, cause) {
+  if (!hasPowerShell()) throw cause;
+  try {
+    const r = await ps.call(q, timeout);
+    if (r && typeof r === 'object') r.fallback = cause.message || String(cause);
+    return r;
+  } catch (e2) {
+    throw new Error((cause.message || cause) + '. Запасной PowerShell: ' + (e2.message || e2));
+  }
+}
+async function nativeOr(q, timeout, run) {
+  if (!(await nativeUp())) return psOrThrow(q, timeout, new Error(nat.reason || 'Нативный помощник недоступен'));
+  try { return await run(); }
+  catch (e) {
+    if (e && e.soft) return psOrThrow(q, timeout, e);
+    if (!fb.isNativeDown(e)) throw e;
+    nat.up = false;
+    if (!nat.reason) nat.reason = e.message;
+    return psOrThrow(q, timeout, e);
+  }
+}
+// Единая точка: базовые операции — iop_win.exe; если он не запустился — PowerShell (win_helper.ps1). UIA/приложения — только PowerShell.
 const win = IS_WIN ? {
   async call(q, timeout) {
-    switch (q.cmd) {
-      case 'monitors': { const r = await nat.raw(['monitors']); r.monitors = r.monitors.map((m, i) => ({ ...m, index: i, id: String(i) })); return r; }
-      case 'screenshot': {
+    // open: ярлыки меню «Пуск» ищет PowerShell; нативный ShellExecute — если его нет
+    if (q.cmd === 'open' && hasPowerShell()) { try { return await ps.call(q, timeout); } catch {} }
+    const native = {
+      monitors: async () => {
+        const r = await nat.raw(['monitors'], timeout);
+        if (!r || !Array.isArray(r.monitors) || !r.monitors.length) throw Object.assign(new Error('Нативный помощник не вернул мониторы'), { soft: true });
+        r.monitors = r.monitors.map((m, i) => ({ ...m, index: i, id: String(i) }));
+        return r;
+      },
+      screenshot: async () => {
         const f = path.join(os.tmpdir(), `iop-shot-${process.pid}.raw`);
-        const r = await nat.raw(['shot', q.x, q.y, q.w, q.h, f]);
-        if (!r.ok) return r;
+        const r = await nat.raw(['shot', q.x, q.y, q.w, q.h, f], timeout);
+        if (!r.ok) throw new Error(r.error || 'Не удалось сделать снимок');
         return { ok: true, bgra: fs.readFileSync(f), w: r.w, h: r.h };
-      }
-      case 'mouse': return nat.raw(['mouse', q.action, q.x, q.y, q.x2 ?? 0, q.y2 ?? 0, q.amount || 0]);
-      case 'type': return nat.raw(['type', String(q.text).replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/\t/g, '\\t')], 120000);
-      case 'key': { const r = await nat.raw(['key', q.keys]); if (!r.ok) throw new Error(r.error); return r; }
-      case 'cursor': return nat.raw(['cursor']);
-      case 'active': return nat.raw(['active']);
-      case 'windows': { const r = await nat.raw(['windows']); return { ok: true, windows: (r.windows || []).filter((w) => !w.min).map((w) => w.title) }; }
-      case 'focus': return nat.raw(['focus', q.title]);
-      case 'open':
-        if (hasPowerShell()) { try { return await ps.call(q, timeout); } catch {} }
-        { const r = await nat.raw(['open', q.name, q.args || '']); return { ok: r.ok, launched: q.name, note: r.ok ? '' : 'Не удалось открыть (код ' + r.code + '). Попробуй полный путь к .exe или команду run.' }; }
-      default:
-        if (!hasPowerShell()) return { ok: false, elements: [], apps: [], error: IS_WINE ? 'Wine: UI Automation недоступен' : 'PowerShell недоступен' };
-        return ps.call(q, timeout);
-    }
+      },
+      mouse: () => nat.raw(['mouse', q.action, q.x, q.y, q.x2 ?? 0, q.y2 ?? 0, q.amount || 0], timeout),
+      type: () => nat.raw(['type', String(q.text).replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/\t/g, '\\t')], timeout || 120000),
+      key: async () => { const r = await nat.raw(['key', q.keys], timeout); if (!r.ok) throw new Error(r.error || 'клавиша'); return r; },
+      cursor: () => nat.raw(['cursor'], timeout),
+      active: () => nat.raw(['active'], timeout),
+      windows: async () => {
+        const r = await nat.raw(['windows'], timeout);
+        return { ok: true, windows: (r.windows || []).filter((w) => w && !w.min).map((w) => w.title).filter(Boolean) };
+      },
+      focus: () => nat.raw(['focus', q.title], timeout),
+      open: async () => {
+        const r = await nat.raw(['open', q.name, q.args || ''], timeout);
+        return { ok: r.ok, launched: q.name, note: r.ok ? '' : 'Не удалось открыть (код ' + r.code + '). Попробуй полный путь к .exe или команду run.' };
+      },
+    };
+    if (native[q.cmd]) return nativeOr(q, timeout, native[q.cmd]);
+    if (!hasPowerShell()) return { ok: false, elements: [], apps: [], error: IS_WINE ? 'Wine: UI Automation недоступен' : 'PowerShell недоступен' };
+    return ps.call(q, timeout);
   },
   stop() { nat.stop(); ps.stop(); },
 } : null;
@@ -147,14 +229,24 @@ function waylandStatus() {
   return { needed: true, ready: shot && input, shot, input, portal, missing };
 }
 
+function electronMonitors() {
+  try { return fb.monitorsFromDisplays(screen.getAllDisplays(), screen.getPrimaryDisplay().id); } catch { return null; }
+}
 // Список мониторов в физических пикселях
 async function monitors() {
-  if (IS_WIN) { const r = await win.call({ cmd: 'monitors' }); return r.monitors; }
-  return screen.getAllDisplays().map((d, i) => ({
-    index: i, id: String(d.id), primary: d.id === screen.getPrimaryDisplay().id,
-    x: Math.round(d.bounds.x * d.scaleFactor), y: Math.round(d.bounds.y * d.scaleFactor),
-    width: Math.round(d.bounds.width * d.scaleFactor), height: Math.round(d.bounds.height * d.scaleFactor), scale: d.scaleFactor,
-  }));
+  if (!IS_WIN) return fb.monitorsFromDisplays(screen.getAllDisplays(), screen.getPrimaryDisplay().id);
+  let reason = '';
+  try {
+    const r = await win.call({ cmd: 'monitors' });
+    if (r && Array.isArray(r.monitors) && r.monitors.length) {
+      if (r.fallback) r.monitors.fallback = r.fallback;
+      return r.monitors;
+    }
+    reason = (r && (r.fallback || r.error)) || 'Нативный помощник не вернул мониторы';
+  } catch (e) { reason = e.message || String(e); }
+  const m = electronMonitors();
+  if (m && m.length) { m.fallback = reason || 'нативный помощник недоступен'; return m; }
+  throw new Error(reason || 'Не удалось получить список мониторов');
 }
 async function pickMonitor(index) {
   const ms = await monitors();
@@ -162,13 +254,25 @@ async function pickMonitor(index) {
 }
 
 // ---------------- Снимок экрана: возвращает nativeImage в физических пикселях выбранного монитора ----------------
+async function screenshotElectron(mon) {
+  const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: Math.max(1, mon.width), height: Math.max(1, mon.height) } });
+  const src = sources.find((s) => String(s.display_id) === String(mon.id)) || sources[mon.index] || sources[0];
+  if (src && !src.thumbnail.isEmpty() && src.thumbnail.getSize().width) return { img: src.thumbnail, mon };
+  throw new Error('desktopCapturer не дал снимок');
+}
 async function screenshot(monIndex = 0) {
   const mon = await pickMonitor(monIndex);
   if (IS_WIN) {
-    const r = await win.call({ cmd: 'screenshot', x: mon.x, y: mon.y, w: mon.width, h: mon.height });
-    if (!r.ok) throw new Error(r.error || 'Не удалось сделать снимок');
-    if (r.bgra) return { img: nativeImage.createFromBitmap(r.bgra, { width: r.w, height: r.h }), mon };
-    return { img: nativeImage.createFromBuffer(Buffer.from(r.png, 'base64')), mon };
+    let r;
+    try { r = await win.call({ cmd: 'screenshot', x: mon.x, y: mon.y, w: mon.width, h: mon.height }); }
+    catch (e) {
+      try { const shot = await screenshotElectron(mon); shot.fallback = e.message; return shot; }
+      catch (e2) { throw new Error(e.message + '. Запасной снимок: ' + e2.message); }
+    }
+    if (r && r.ok && r.bgra) return { img: nativeImage.createFromBitmap(r.bgra, { width: r.w, height: r.h }), mon, fallback: r.fallback || null };
+    if (r && r.ok && r.png) return { img: nativeImage.createFromBuffer(Buffer.from(r.png, 'base64')), mon, fallback: r.fallback || null };
+    try { const shot = await screenshotElectron(mon); shot.fallback = (r && r.error) || (r && r.fallback) || 'снимок помощника пуст'; return shot; }
+    catch (e2) { throw new Error(((r && (r.error || r.fallback)) || 'Не удалось сделать снимок') + '. Запасной снимок: ' + e2.message); }
   }
   const sess = sessionInfo();
   if (!sess.wayland) {

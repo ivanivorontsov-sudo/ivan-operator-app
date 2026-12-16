@@ -1,4 +1,4 @@
-; ИванОператор — установщик Windows, собирается нативным makensis на Linux (без wine). 1.2.8
+; ИванОператор — установщик Windows, собирается нативным makensis на Linux (без wine). 1.2.9
 Unicode true
 !include "MUI2.nsh"
 !ifndef VERSION
