@@ -18,6 +18,7 @@ const recipes = require('./recipes');
 const { Recorder } = require('./recorder');
 const guard = require('./guard');
 const { Autonomy } = require('./auto');
+const { monitorsForTask } = require('./win_fallback');
 
 const CLICKS = new Set(['click', 'double_click', 'triple_click', 'right_click', 'middle_click', 'move']);
 
@@ -248,7 +249,11 @@ class Agent {
         if (md === 'dom' && (/browser_/i.test(taskText) || /browser_open|duck\.ai|chat\.|huggingface|perplexity|chatgpt/i.test(cur+taskText)))
           cur += '\nДля веб-задач используй ТОЛЬКО browser_open / browser_click / browser_type / browser_read / browser_key — не click/type по пикселям и не element=N.';
         cur += obs.dom ? `\nБЫСТРЫЙ РЕЖИМ (только код): снимков экрана нет. Шаг ${step}. Верни пачку {"actions":[...]}: заполни ВСЕ поля из списка за один ответ (browser_fill с полем fields или несколько browser_type/browser_select/browser_check), затем нажми кнопку отправки/«Далее».` : `\nСнимок экрана после шага (${obs.tsize.width}×${obs.tsize.height}). Шаг ${step}. Можно вернуть одно действие или пачку {"actions":[...]}.${s.provider === 'webchat' ? ' Модель медленная — заполняй сразу ВСЕ видимые поля одной пачкой.' : ''}`;
-        const env = await context.environment(this.app, { mon: obs.mon || (await platform.monitors())[s.monitor || 0], img: obs.dom ? { width: 1, height: 1 } : obs.tsize, coords: s.coords, monitors: await platform.monitors(), vision: (providers.PRESETS[s.provider] || {}).vision !== false });
+        const monPack = await monitorsForTask({ dom: !!obs.dom, load: () => platform.monitors() });
+        if (monPack.fallback && !this._monWarned) { this._monWarned = true; this.emit({ kind: 'warn', text: (obs.dom ? 'Быстрый режим «только код» продолжается без нативного помощника. ' : 'Снимки и ввод идут запасным путём. ') + monPack.fallback }); }
+        const mons = monPack.monitors;
+        const mon = obs.mon || mons[s.monitor || 0] || mons[0];
+        const env = await context.environment(this.app, { mon, img: obs.dom ? { width: 1, height: 1 } : obs.tsize, coords: s.coords, monitors: mons, vision: (providers.PRESETS[s.provider] || {}).vision !== false });
         const system = context.readPrompt(this.app) + '\n\n' + env + (md === 'hybrid' ? '\n\n## ГИБРИДНЫЙ РЕЖИМ (по умолчанию)\nСначала работай по снимку экрана: находи кнопки/поля глазами и кликай по координатам. Если элемент не находится или клик не срабатывает — переходи на код страницы (browser_read/browser_click/… по selector) или метки элементов; программа сама подскажет, когда переключиться.' : '') + (md === 'vision' ? '\n\n## РЕЖИМ «ТОЛЬКО ЗРЕНИЕ»\nДействия browser_* и номера элементов ОТКЛЮЧЕНЫ. Находи кнопки и поля только по снимку экрана и кликай по координатам (click/type/hotkey/scroll). Кнопки ниже края окна — прокручивай (scroll) и ищи заново. После каждой страницы формы проверяй красные сообщения об ошибках и исправляй поля.' : '');
         const system2 = system + (this.dataDir ? recipes.hint(this.dataDir) : '') + (this.auto ? this.auto.skills.hint() + this.auto.extraHint(s, taskText) : '');
         let msgs = buildMessages(this.history, { system: system2, currentShot: obs.dom ? null : { data: obs.data, tokens: obs.tokens }, currentText: cur });
