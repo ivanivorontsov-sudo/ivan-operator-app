@@ -72,6 +72,8 @@ function saveSettings(s) {
   if (disk.key && safeStorage.isEncryptionAvailable()) { disk.keyEnc = safeStorage.encryptString(disk.key).toString('base64'); delete disk.key; }
   fs.mkdirSync(dataDir(), { recursive: true });
   fs.writeFileSync(settingsFile(), JSON.stringify(disk, null, 2));
+  // 1.3.0: единый источник настроек — сообщаем окну, чтобы главная и «Настройки» не расходились
+  try { if (win && !win.isDestroyed()) win.webContents.send('settings-changed', settings); } catch {}
   return settings;
 }
 
@@ -117,6 +119,8 @@ function makeAgent() {
 try { if (platform.sessionInfo().wayland) platform.ensureYdotoold().catch(() => {}); } catch {}
 ipcMain.handle('get-settings', () => ({ settings, presets: providers.PRESETS, profiles: Object.fromEntries(Object.entries(sizing.PROFILES).map(([k, v]) => [k, v.label])), choices: localsetup.CHOICES, recommended: localsetup.recommend(), platform: process.platform, session: { ...platform.sessionInfo(), wl: (() => { try { return platform.waylandStatus(); } catch { return null; } })() }, dataDir: dataDir() }));
 ipcMain.handle('save-settings', (_e, s) => saveSettings(s));
+// 1.3.0: частичное изменение (выбор ИИ/сервиса) — накладывается на актуальные настройки главного процесса, без гонки со старой копией из окна
+ipcMain.handle('patch-settings', (_e, patch) => { const p = { ...(patch || {}) }; delete p.key; delete p.legalAccepted; delete p.legalAcceptNew; return saveSettings({ ...settings, ...p }); });
 ipcMain.handle('legal-get', () => ({ text: legal.LEGAL_TEXT, version: legal.LEGAL_VERSION, accepted: legal.isAccepted(settings), record: settings.legalAccepted || null }));
 ipcMain.handle('legal-accept', () => { saveSettings({ ...settings, legalAcceptNew: legal.acceptRecord(app.getVersion()) }); return settings.legalAccepted; });
 ipcMain.handle('legal-quit', () => { app.quit(); return true; });

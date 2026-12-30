@@ -35,7 +35,7 @@ iop.onEvent((e) => {
 const fmtT = (n) => Number(n || 0).toLocaleString('ru-RU');
 function showTokens(t) { $('tokens').textContent = `токены: сессия ${(t.estimated ? '≈' : '') + fmtT(t.session)} · прошлые ${fmtT(t.prev)} · всего ${fmtT(t.all)}`; $('tokens').title = `Текущая задача: ${fmtT(t.total)}${t.limit ? ' из ' + fmtT(t.limit) : ''}\nЭта сессия: ${fmtT(t.session)}\nПрошлые сессии: ${fmtT(t.prev)}\nВсего: ${fmtT(t.all)}`; }
 if (iop.tokensInfo) iop.tokensInfo().then((t) => t && showTokens(t)).catch(() => {});
-async function savePauseEvery() { const v = Math.max(0, Math.min(300, parseInt($('qPauseEvery').value, 10) || 0)); $('qPauseEvery').value = v; if (!S) return; S.pauseEvery = v; await iop.saveSettings({ ...S }); if ($('pauseEvery')) $('pauseEvery').value = v; }
+async function savePauseEvery() { const v = Math.max(0, Math.min(300, parseInt($('qPauseEvery').value, 10) || 0)); $('qPauseEvery').value = v; if (!S) return; S = await iop.patchSettings({ pauseEvery: v }); if ($('pauseEvery')) $('pauseEvery').value = v; }
 $('qPauseEvery').addEventListener('change', savePauseEvery);
 async function send() { const t = $('input').value.trim(); if (!t || busy) return; $('input').value = ''; setBusy(true); const r = await iop.send(t); if (r.error) { add('error', r.error); setBusy(false); } }
 $('send').onclick = send; $('stop').onclick = () => iop.stop();
@@ -49,7 +49,9 @@ function fill() {
   $('fallbacksText').value = (S.fallbacks || []).map((f) => [f.provider, f.model, f.key ? f.key : ''].filter(Boolean).join(' | ')).join('\n');
 }
 function collect() { const o = { ...S };
-  o.fallbacks = ($('fallbacksText').value || '').split('\n').map((l) => l.split('|').map((x) => x.trim())).filter((a) => a[0]).map(([provider, model, key]) => ({ provider, model: model || (META.presets[provider] || {}).model || '', key: key || '', base: '' })); for (const f of FIELDS) { const el = $(f); if (!el) continue; o[f] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value; } return o; }
+  o.fallbacks = ($('fallbacksText').value || '').split('\n').map((l) => l.split('|').map((x) => x.trim())).filter((a) => a[0]).map(([provider, model, key]) => ({ provider, model: model || (META.presets[provider] || {}).model || '', key: key || '', base: '' })); for (const f of FIELDS) { const el = $(f); if (!el) continue; o[f] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value; }
+  if (!o.webchat && S.webchat) o.webchat = S.webchat; // список сервисов ещё не заполнен — не стираем сохранённый выбор
+  return o; }
 
 async function init() {
   META = await iop.getSettings(); S = META.settings;
@@ -70,10 +72,24 @@ $('provider').onchange = async () => {
   $('visionWarn').hidden = p.vision !== false;
 };
 $('model').onchange = async () => { const g = await iop.guessProfile($('provider').value, $('model').value); $('profile').value = g.profile; $('coords').value = g.coords; };
-$('save').onclick = async () => { S = await iop.saveSettings(collect()); $('testRes').textContent = 'Сохранено ✓'; };
+// 1.3.0: «Сохранить» берёт за основу актуальные настройки главного процесса (а не устаревшую копию окна),
+// иначе выбор ИИ, сделанный в другом месте, затирался старым значением.
+async function saveForm() { const cur = (await iop.getSettings()).settings; S = { ...cur }; const o = collect(); S = await iop.saveSettings(o); fill(); return S; }
+$('save').onclick = async () => { await saveForm(); $('testRes').textContent = 'Сохранено ✓'; };
+// 1.3.0: тип ИИ и сервис встроенного браузера применяются и сохраняются сразу при выборе, без кнопки «Сохранить»
+async function applyChoiceNow() {
+  const patch = { provider: $('provider').value };
+  if ($('webchat') && $('webchat').value) patch.webchat = $('webchat').value;
+  S = await iop.patchSettings(patch);
+  $('provider').value = S.provider; if ($('webchat') && S.webchat) $('webchat').value = S.webchat;
+  if ($('testRes')) $('testRes').textContent = 'ИИ переключён и сохранён ✓';
+}
+let applying = Promise.resolve();
+const queueApply = () => { applying = applying.then(applyChoiceNow).catch((e) => console.error(e)); return applying; };
+$('provider').addEventListener('change', queueApply);
 $('loadModels').onclick = async () => { const l = await iop.listModels(collect()); $('modelList').innerHTML = l.map((m) => `<option value="${esc(m)}">`).join(''); $('testRes').textContent = l.length ? `Моделей: ${l.length}` : 'Список не получен'; };
 $('test').onclick = async () => { $('testRes').textContent = 'Проверяю…'; const r = await iop.testConnection(collect()); $('testRes').textContent = r.ok ? `✓ Ответ за ${r.sec} с: ${r.text}` : '✗ ' + r.error; };
-$('shotTest').onclick = async () => { await iop.saveSettings(collect()); try { const r = await iop.shotTest(); $('shotRes').innerHTML = `Монитор: ${r.mon.width}×${r.mon.height}, снимок: ${r.real.width}×${r.real.height}, модели уйдёт: ${r.model.width}×${r.model.height}<br><img src="${r.preview}">`; } catch (e) { $('shotRes').textContent = String(e); } };
+$('shotTest').onclick = async () => { await saveForm(); try { const r = await iop.shotTest(); $('shotRes').innerHTML = `Монитор: ${r.mon.width}×${r.mon.height}, снимок: ${r.real.width}×${r.real.height}, модели уйдёт: ${r.model.width}×${r.model.height}<br><img src="${r.preview}">`; } catch (e) { $('shotRes').textContent = String(e); } };
 $('openData').onclick = () => iop.openData();
 $('savePrompt').onclick = async () => { await iop.writePrompt($('promptText').value); $('envPreview').textContent = 'Сохранено ✓'; };
 $('resetPrompt').onclick = async () => { $('promptText').value = await iop.resetPrompt(); };
@@ -127,6 +143,7 @@ $('adbSetup').onclick = async () => { $('adbState').textContent = 'Скачив�
   const sites = await window.iop.webchatSites();
   sel.innerHTML = Object.entries(sites).map(([k, v]) => `<option value="${k}">${v.label}${v.guest ? ' — можно без входа' : ''}${v.images ? ' · картинки' : ''}</option>`).join('');
   const st = await window.iop.getSettings(); if (st.settings.webchat) sel.value = st.settings.webchat;
+  sel.addEventListener('change', () => { if (sel.value) queueApply(); });
   const sync = () => { $w('webchatBox').style.display = $w('provider').value === 'webchat' ? '' : 'none'; };
   $w('provider').addEventListener('change', sync); sync();
   $w('wcLogin').onclick = async () => { await window.iop.webchatLogin(sel.value, $w('webchatUrl').value || undefined); $w('wcStatus').textContent = 'Окно открыто. Войдите, затем нажмите «Проверить вход».'; };
@@ -150,19 +167,39 @@ $('rOpen').onclick = () => iop.remoteOpen();
 $('rReset').onclick = async () => { await iop.remoteResetToken(); remoteRefresh(); };
 $('schAdd').onclick = async () => { const r = await iop.scheduleAdd($('schSpec').value, $('schTask').value); if (!r.ok) alert(r.error); remoteRefresh(); };
 
-// 1.2.0: выбор ИИ и конкретного чата прямо в главном окне
+// 1.2.0 / 1.3.0: конкретный чат прямо в главном окне. Выбор ИИ — только в «Настройках» (применяется сразу), здесь лишь показывается.
+let chatSites = {};
+function showCurrentAi(st) {
+  if (!st) return;
+  const p = (META && META.presets && META.presets[st.provider]) ? META.presets[st.provider].label : st.provider;
+  const txt = st.provider === 'webchat' ? 'ИИ: ' + ((chatSites[st.webchat] || {}).label || st.webchat || 'веб-чат') + ' (встроенный браузер)' : 'ИИ: ' + p + (st.model ? ' / ' + st.model : '');
+  if ($('qAiNow')) $('qAiNow').textContent = txt;
+}
+function syncSettingsForm(st) {
+  if (!st) return;
+  S = st;
+  if ($('provider') && document.activeElement !== $('provider')) $('provider').value = st.provider;
+  if ($('webchat') && st.webchat && document.activeElement !== $('webchat')) $('webchat').value = st.webchat;
+  if ($('webchatBox')) $('webchatBox').style.display = st.provider === 'webchat' ? '' : 'none';
+  if ($('qPauseEvery') && document.activeElement !== $('qPauseEvery')) $('qPauseEvery').value = st.pauseEvery || 0;
+  if ($('pauseEvery') && document.activeElement !== $('pauseEvery')) $('pauseEvery').value = st.pauseEvery || 0;
+  if ($('qAutoSwitch')) $('qAutoSwitch').checked = st.autoModelSwitch !== false;
+  showCurrentAi(st);
+}
 (async () => {
-  const q = $('qWebchat'); if (!q) return;
-  const sites = await iop.webchatSites(); const st = await iop.getSettings();
-  const own = st.settings.provider !== 'webchat' ? `<option value="">Из настроек: ${esc(st.settings.provider)}${st.settings.model ? ' / ' + esc(st.settings.model) : ''}</option>` : '';
-  q.innerHTML = own + Object.entries(sites).filter(([k]) => k !== 'custom').map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('');
-  q.value = st.settings.provider === 'webchat' ? (st.settings.webchat || 'duckai') : '';
-  const pick = async () => { if (!q.value) { $('qChatSt').textContent = 'Используется ИИ из настроек'; return; } const url = $('qChatList').value; await iop.webchatPick(q.value, url); $('qChatSt').textContent = url ? 'Работаю в выбранном чате' : 'Будет новый чат'; };
-  q.onchange = () => { $('qChatList').innerHTML = '<option value="">➕ Новый чат</option>'; pick(); };
-  $('qChatList').onchange = pick;
-  $('qChats').onclick = async () => { $('qChatSt').textContent = 'Загружаю список…'; if (!q.value) { $('qChatSt').textContent = 'Сначала выберите веб-чат в списке «ИИ»'; return; } const r = await iop.webchatChats(q.value);
-    if (!r.ok || !r.chats.length) { $('qChatSt').textContent = !r.ok ? r.error : r.loggedIn === false ? 'Вы не вошли в этот ИИ — история чатов есть только после входа. Нажмите «Войти в веб-чат» в настройках (или работайте без входа: будет новый чат).' : 'Вход есть, но сохранённых чатов пока нет — будет новый чат.'; return; }
-    $('qChatList').innerHTML = '<option value="">➕ Новый чат</option>' + r.chats.map((c) => `<option value="${esc(c.url)}">${esc(c.title)}</option>`).join(''); $('qChatSt').textContent = 'Чатов: ' + r.chats.length; };
+  try { chatSites = await iop.webchatSites(); } catch {}
+  const { settings: st } = await iop.getSettings(); syncSettingsForm(st);
+  if (iop.onSettings) iop.onSettings((s) => syncSettingsForm(s));
+  const curSite = () => (S && S.provider === 'webchat' ? (S.webchat || 'duckai') : '');
+  $('qChatList').onchange = async () => { const id = curSite(); if (!id) { $('qChatSt').textContent = 'Чаты есть только у ИИ во встроенном браузере (Настройки → Провайдер)'; return; } const url = $('qChatList').value; await iop.webchatPick(id, url); $('qChatSt').textContent = url ? 'Работаю в выбранном чате' : 'Будет новый чат'; };
+  $('qChats').onclick = async () => {
+    const id = curSite();
+    $('qChatList').innerHTML = '<option value="">➕ Новый чат</option>';
+    if (!id) { $('qChatSt').textContent = 'Сейчас выбран ИИ не из встроенного браузера — список чатов есть только у веб-чатов (Настройки → Провайдер)'; return; }
+    $('qChatSt').textContent = 'Загружаю список…';
+    const r = await iop.webchatChats(id);
+    if (!r.ok || !r.chats.length) { $('qChatSt').textContent = !r.ok ? r.error : r.loggedIn === false ? 'Вы не вошли в этот ИИ — история чатов есть только после входа. Нажмите «Войти в веб-чат» в настройках (или работайте без входа: будет новый чат).' : 'Сохранённых чатов не найдено — будет новый чат. Если чаты есть, откройте окно этого ИИ («Войти в веб-чат») и нажмите «Чаты…» ещё раз.'; return; }
+    $('qChatList').innerHTML = '<option value="">➕ Новый чат</option>' + r.chats.map((c) => '<option value="' + esc(c.url) + '">' + esc(c.title) + '</option>').join(''); $('qChatSt').textContent = 'Чатов: ' + r.chats.length; };
   iop.onCompact && iop.onCompact((on) => document.body.classList.toggle('compact', on));
 })();
 
@@ -229,7 +266,7 @@ $('pxImport').onclick = async () => auShow('xOut', await AU('import', { settings
 
 // 1.2.2: быстрый переключатель в главном окне
 (async () => { try { const { settings: s } = await iop.getSettings(); $('qAutoSwitch').checked = s.autoModelSwitch !== false; } catch {} })();
-$('qAutoSwitch').onchange = async () => { const { settings: s } = await iop.getSettings(); const v = $('qAutoSwitch').checked; await iop.saveSettings({ ...s, autoModelSwitch: v }); if ($('auAutoSwitch')) $('auAutoSwitch').checked = v; };
+$('qAutoSwitch').onchange = async () => { const v = $('qAutoSwitch').checked; S = await iop.patchSettings({ autoModelSwitch: v }); if ($('auAutoSwitch')) $('auAutoSwitch').checked = v; };
 
 // 1.2.8: юридическое предупреждение — при первом запуске и после изменения редакции текста
 async function legalOpen(force) {

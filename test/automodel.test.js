@@ -13,6 +13,6 @@ test('настройка сохраняется: есть в defaults, в окн
   const root = path.join(__dirname, '..', 'app');
   assert.match(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), /autoModelSwitch: true/);
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8'); assert.match(html, /id="qAutoSwitch"/); assert.match(html, /id="auAutoSwitch"/);
-  const r = fs.readFileSync(path.join(root, 'renderer.js'), 'utf8'); assert.match(r, /saveSettings\(\{ \.\.\.s, autoModelSwitch: v \}\)/);
+  const r = fs.readFileSync(path.join(root, 'renderer.js'), 'utf8'); assert.match(r, /patchSettings\(\{ autoModelSwitch: v \}\)/);
   const a = fs.readFileSync(path.join(root, 'agent.js'), 'utf8'); assert.match(a, /require\('\.\/chain'\)\.buildChain/);
 });
